@@ -29,8 +29,21 @@ Added:    database/migrations/2026_11_loan_engine.sql, database/migrations/2026_
 Modified: database/init_db.py, routes/loans.py, routes/savings.py, scheduler.py,
           services/inbox.py, services/loans.py, services/season_close.py
 Everything else is exactly as you sent it.
-(Your `.git` folder is included, so `git status` / `git diff` shows precisely what changed.)
+(This zip has no `.git` folder, so unzipping over your project never touches your git history. Run `git status` to see what changed.)
 
 ## Known gap
 Season close still deletes any loans that are open at the reset. Settle or carry over open loans
 first, or ask for season-close handling to be added.
+
+---
+
+## Release: other members' predictions (no database change)
+New endpoint `GET /api/predictions/matchday/<matchday>/members` shows everyone's picks for a matchday,
+but only after predictions have closed (the whole matchday closes 1 hour before its first kickoff,
+the same rule that stops editing). Before that it returns `closed: false` and no prediction data at all,
+so nothing can be read early from the network. Only approved members who made predictions are listed,
+the viewer is left out, and fee-locked members get a 403 like on the other prediction pages.
+
+Added:    services/matchday_members.py
+Modified: routes/predictions.py   (one new route; nothing existing changed)
+No SQL to run. `services/predictions.py` is untouched.

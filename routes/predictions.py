@@ -10,6 +10,7 @@ from services.predictions import (
 from utils.token import token_required, role_required
 from utils.errors import server_error
 from services.treasurer import get_user_eligibility
+from services.matchday_members import get_matchday_members_predictions
 
 predictions_bp = Blueprint("predictions", __name__)
 
@@ -233,3 +234,24 @@ def previous_matchday():
     except Exception as e:
         print("Error in previous_matchday:", e)
         return server_error(e, "fetch previous matchday performance")
+
+
+# --- Other members' predictions for a matchday (only once it has closed) ---
+@predictions_bp.route("/matchday/<int:matchday>/members", methods=["GET", "OPTIONS"])
+@token_required
+def matchday_members_predictions(matchday):
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+    viewer_id = request.user.get("user_id")
+    try:
+        # Same gate as the rest of the prediction pages: a member locked for
+        # an unpaid commitment fee can't use anything prediction-related.
+        eligibility = get_user_eligibility(viewer_id)
+        if not eligibility["eligible"]:
+            return jsonify({"message": eligibility["reason"]}), 403
+        # While the matchday is still open this returns closed=false and NO
+        # predictions -- the hiding happens here, not in the page.
+        return jsonify(get_matchday_members_predictions(matchday, viewer_id)), 200
+    except Exception as e:
+        print("Error in matchday_members_predictions:", e)
+        return server_error(e, "fetch other members' predictions")
