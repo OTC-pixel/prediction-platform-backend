@@ -19,13 +19,34 @@ BBC_URN = "urn:bbc:sportsdata:football:tournament-collection:collated"
 # How long after kickoff before we bother asking the API whether a fixture
 # has finished. 90 min regulation + halftime + typical stoppage time is
 # usually done well within 2h; this buffer just avoids wasted API calls
-# while a match is still plausibly in progress. Full-time itself is what
-# actually gates scoring (via the API's own status field) -- this is only
-# "don't bother checking yet", not "trust the clock as the source of truth".
+# while a match is still plausibly in progress.
 RESULT_CHECK_BUFFER = timedelta(hours=2, minutes=15)
 
+# Fallback: if a fixture still has no result this long after kickoff,
+# treat it as postponed/void (everyone gets 0). 10 hours is enough for
+# any realistic delay, extra time, or late API update.
+POSTPONED_FALLBACK_AFTER = timedelta(hours=10)
 
-# Ensure get_db returns a DictCursor
+VOID_RESULT = "P-P"
+VOID_STATUSES = {"Postponed", "Suspended", "Cancelled", "Canceled", "Abandoned"}
+VOID_LABEL_MARKERS = ("postponed", "suspended", "cancelled", "canceled", "abandoned")
+
+
+def is_postponed_or_void_event(event) -> bool:
+    """True if the BBC event is postponed / suspended / cancelled."""
+    status = (event.get("status") or "").strip()
+    if status in VOID_STATUSES:
+        return True
+    for field in ("periodLabel", "statusComment"):
+        val = event.get(field) or {}
+        if isinstance(val, dict):
+            val = val.get("value") or ""
+        val = str(val).lower()
+        if any(m in val for m in VOID_LABEL_MARKERS):
+            return True
+    return False
+
+
 def get_dict_db():
     conn = get_db()
     conn.cursor_factory = psycopg2.extras.DictCursor
@@ -61,10 +82,13 @@ def get_latest_completed_matchday():
 
 
 def fetch_results_for_matchday(matchday):
-    """Fetch fixture results from the BBC API for a given matchday."""
+    """Fetch fixture results from the BBC API for a given matchday (batch path)."""
     with get_db() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-            cur.execute("SELECT fixture_id, home_team, away_team, kickoff_time FROM fixtures WHERE matchday = %s", (matchday,))
+            cur.execute(
+                "SELECT fixture_id, home_team, away_team, kickoff_time FROM fixtures WHERE matchday = %s",
+                (matchday,),
+            )
             fixtures = cur.fetchall()
 
     results_json = []
@@ -76,14 +100,14 @@ def fetch_results_for_matchday(matchday):
         away = fixture['away_team']
         kickoff = fixture['kickoff_time']
 
-        date_str = kickoff[:10]  # YYYY-MM-DD
+        date_str = kickoff[:10]
         logger.info("Fetching results for %s vs %s on %s...", home, away, date_str)
 
         params = {
             "selectedStartDate": date_str,
             "selectedEndDate": date_str,
             "todayDate": datetime.now().strftime('%Y-%m-%d'),
-            "urn": BBC_URN
+            "urn": BBC_URN,
         }
 
         try:
@@ -108,10 +132,11 @@ def fetch_results_for_matchday(matchday):
                         score_away = event.get("away", {}).get("runningScores", {}).get("fulltime")
 
                         if (
-                            home.lower() == ev_home and
-                            away.lower() == ev_away and
-                            ev_kickoff.startswith(date_str) and
-                            score_home is not None and score_away is not None
+                            home.lower() == ev_home
+                            and away.lower() == ev_away
+                            and ev_kickoff.startswith(date_str)
+                            and score_home is not None
+                            and score_away is not None
                         ):
                             result_str = f"{score_home}-{score_away}"
                             results_json.append({
@@ -122,9 +147,9 @@ def fetch_results_for_matchday(matchday):
                                 "score": {
                                     "fulltime": {
                                         "home": score_home,
-                                        "away": score_away
+                                        "away": score_away,
                                     }
-                                }
+                                },
                             })
                             human_results.append(f"{home} {score_home} - {score_away} {away}")
                             break
@@ -145,7 +170,7 @@ def store_results(matchday, results_json, human_results):
             cur.execute("""
                 INSERT INTO results (matchday, results_json, updated_at)
                 VALUES (%s, %s, %s)
-                ON CONFLICT (matchday) DO UPDATE 
+                ON CONFLICT (matchday) DO UPDATE
                 SET results_json = EXCLUDED.results_json, updated_at = EXCLUDED.updated_at
             """, (matchday, results_json_text, now_str))
 
@@ -155,8 +180,14 @@ def store_results(matchday, results_json, human_results):
                 away_score = result['score']['fulltime']['away']
                 result_str = f"{home_score}-{away_score}"
 
-                cur.execute("UPDATE fixtures SET result = %s WHERE fixture_id = %s", (result_str, fixture_id))
-                cur.execute("UPDATE predictions SET final_result = %s WHERE fixture_id = %s", (result_str, fixture_id))
+                cur.execute(
+                    "UPDATE fixtures SET result = %s WHERE fixture_id = %s",
+                    (result_str, fixture_id),
+                )
+                cur.execute(
+                    "UPDATE predictions SET final_result = %s WHERE fixture_id = %s",
+                    (result_str, fixture_id),
+                )
 
         conn.commit()
         logger.info("Stored results and updated records for matchday %s.", matchday)
@@ -164,10 +195,8 @@ def store_results(matchday, results_json, human_results):
 
 def run_once():
     """
-    Whole-matchday batch path -- kept as the manual/admin fallback (still
-    reachable via the CLI / __main__ below, or by calling it directly).
-    Not used by the scheduler anymore; see process_pending_results() for
-    the automatic per-fixture path.
+    Whole-matchday batch path -- kept as the manual/admin fallback.
+    Not used by the scheduler anymore; see process_pending_results().
     """
     matchday = get_latest_completed_matchday()
     if matchday is None:
@@ -185,21 +214,12 @@ def run_once():
 
 
 # --- Per-fixture incremental path -------------------------------------
-#
-# Instead of waiting for an entire matchday's last kickoff to be hours in
-# the past, this checks each not-yet-scored fixture individually against
-# how long ago IT kicked off, and asks the API for that specific date.
-# The API already reports each match's status independently (see the
-# "status" check in fetch_results_for_matchday above) -- a match doesn't
-# need its matchday-mates to be finished for the API to say it's done.
 
 def get_pending_fixtures():
     """
     Fixtures that plausibly have a result available but haven't been
     scored yet: result is still NULL, and kickoff was far enough in the
-    past to be worth checking. This is the query that replaces the old
-    "wait for the whole matchday" gate -- everything here is judged
-    fixture-by-fixture.
+    past to be worth checking.
     """
     db = get_db()
     cur = db.cursor()
@@ -219,63 +239,74 @@ def get_pending_fixtures():
             pass
 
 
-def _fetch_finished_events_for_date(date_str):
+def _fetch_events_for_date(date_str):
     """
-    One BBC API call for a given date, returning only events that have
-    actually gone final (status Result/PostEvent) with a score attached.
-    This is the same request/parse logic fetch_results_for_matchday uses
-    per-fixture, pulled out so process_pending_results can call it once
-    per distinct date instead of once per fixture on that date.
+    One BBC API call for a given date.
+    Returns two lists:
+      - finished: events with a full-time score (PostEvent / Result)
+      - voided:   events marked Postponed / Suspended / Cancelled
     """
     params = {
         "selectedStartDate": date_str,
         "selectedEndDate": date_str,
         "todayDate": datetime.now().strftime('%Y-%m-%d'),
-        "urn": BBC_URN
+        "urn": BBC_URN,
     }
 
     finished = []
+    voided = []
+
     try:
-        response = requests.get(BBC_API, params=params)
+        response = requests.get(BBC_API, params=params, timeout=15)
         if response.status_code != 200:
             logger.warning("Failed request for %s: %s", date_str, response.status_code)
-            return finished
+            return finished, voided
 
         data = response.json()
         for group in data.get("eventGroups", []):
             for subgroup in group.get("secondaryGroups", []):
                 for event in subgroup.get("events", []):
-                    if event.get("status") not in ["Result", "PostEvent"]:
+                    home = event.get("home", {}).get("fullName", "").lower()
+                    away = event.get("away", {}).get("fullName", "").lower()
+                    kickoff = event.get("startDateTime", "")
+
+                    if is_postponed_or_void_event(event):
+                        voided.append({
+                            "home": home,
+                            "away": away,
+                            "kickoff": kickoff,
+                        })
                         continue
+
+                    if event.get("status") not in ("Result", "PostEvent"):
+                        continue
+
                     score_home = event.get("home", {}).get("runningScores", {}).get("fulltime")
                     score_away = event.get("away", {}).get("runningScores", {}).get("fulltime")
                     if score_home is None or score_away is None:
                         continue
+
                     finished.append({
-                        "home": event.get("home", {}).get("fullName", "").lower(),
-                        "away": event.get("away", {}).get("fullName", "").lower(),
-                        "kickoff": event.get("startDateTime", ""),
+                        "home": home,
+                        "away": away,
+                        "kickoff": kickoff,
                         "home_score": score_home,
                         "away_score": score_away,
                     })
     except Exception as e:
-        logger.warning("Error fetching results for %s: %s", date_str, e)
+        logger.warning("Error fetching events for %s: %s", date_str, e)
 
-    return finished
+    return finished, voided
 
 
 def process_pending_results():
     """
-    Scheduler entry point for the incremental path: check every
-    not-yet-scored fixture whose kickoff is far enough in the past,
-    group them by date (one API call per date, not per fixture), and
-    score any that the API confirms have finished.
+    Scheduler entry point for the incremental path.
 
-    Safe to run as often as you like -- get_pending_fixtures() only ever
-    returns fixtures with result IS NULL, and
-    store_and_evaluate_fixture_result() re-checks that same condition
-    atomically at write time, so a fixture already scored (by this run or
-    a previous one) is never re-fetched or re-processed.
+    1. Score any fixture the API confirms has finished (normal path).
+    2. Mark as P-P any fixture the API now reports as Postponed/Suspended.
+    3. Fallback: if a fixture is still scoreless 10 hours after kickoff,
+       mark it P-P so the matchday can complete and everyone gets 0 on it.
     """
     pending = get_pending_fixtures()
     if not pending:
@@ -287,33 +318,80 @@ def process_pending_results():
         date_str = f["kickoff_time"][:10]
         by_date.setdefault(date_str, []).append(f)
 
-    processed = 0
+    scored = 0
+    voided_count = 0
+    now = datetime.now(timezone.utc)
+
     for date_str, fixtures in by_date.items():
         logger.info("Checking %s pending fixture(s) for %s...", len(fixtures), date_str)
-        events = _fetch_finished_events_for_date(date_str)
-        if not events:
-            continue
+        finished_events, voided_events = _fetch_events_for_date(date_str)
 
         for fixture in fixtures:
             home = fixture["home_team"].lower()
             away = fixture["away_team"].lower()
+            fixture_id = fixture["fixture_id"]
+
+            # 1. Normal finished score
             match = next(
-                (e for e in events
-                 if e["home"] == home and e["away"] == away and e["kickoff"].startswith(date_str)),
-                None
+                (
+                    e for e in finished_events
+                    if e["home"] == home
+                    and e["away"] == away
+                    and e["kickoff"].startswith(date_str)
+                ),
+                None,
             )
-            if not match:
+            if match:
+                result_str = f"{match['home_score']}-{match['away_score']}"
+                if store_and_evaluate_fixture_result(fixture_id, result_str):
+                    scored += 1
+                    logger.info(
+                        "Scored fixture %s: %s %s %s",
+                        fixture_id, fixture["home_team"], result_str, fixture["away_team"],
+                    )
                 continue
 
-            result_str = f"{match['home_score']}-{match['away_score']}"
-            if store_and_evaluate_fixture_result(fixture["fixture_id"], result_str):
-                processed += 1
-                logger.info(
-                    "Scored fixture %s: %s %s %s",
-                    fixture["fixture_id"], fixture["home_team"], result_str, fixture["away_team"]
-                )
+            # 2. API explicitly says postponed / suspended
+            void_match = next(
+                (
+                    e for e in voided_events
+                    if e["home"] == home
+                    and e["away"] == away
+                    and e["kickoff"].startswith(date_str)
+                ),
+                None,
+            )
+            if void_match:
+                if store_and_evaluate_fixture_result(fixture_id, VOID_RESULT):
+                    voided_count += 1
+                    logger.info(
+                        "Marked fixture %s as %s (API status): %s vs %s",
+                        fixture_id, VOID_RESULT, fixture["home_team"], fixture["away_team"],
+                    )
+                continue
 
-    logger.info("process_pending_results: scored %s fixture(s).", processed)
+            # 3. Fallback – still no result long after kickoff
+            try:
+                kickoff_dt = datetime.fromisoformat(
+                    str(fixture["kickoff_time"]).replace("Z", "+00:00")
+                )
+                if kickoff_dt.tzinfo is None:
+                    kickoff_dt = kickoff_dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+
+            if now >= kickoff_dt + POSTPONED_FALLBACK_AFTER:
+                if store_and_evaluate_fixture_result(fixture_id, VOID_RESULT):
+                    voided_count += 1
+                    logger.info(
+                        "Marked fixture %s as %s (10h fallback, no API result): %s vs %s",
+                        fixture_id, VOID_RESULT, fixture["home_team"], fixture["away_team"],
+                    )
+
+    logger.info(
+        "process_pending_results: scored %s fixture(s), voided %s fixture(s).",
+        scored, voided_count,
+    )
 
 
 if __name__ == "__main__":

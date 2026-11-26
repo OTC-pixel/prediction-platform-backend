@@ -9,6 +9,10 @@ from services.treasurer import get_user_eligibility
 ISO_Z_RE = re.compile(r"Z$")
 SCORE_RE = re.compile(r"^\d{1,2}-\d{1,2}$")
 
+# Results that mean the fixture was voided (postponed / suspended / cancelled).
+# Everyone who predicted on these fixtures receives 0 points.
+VOID_RESULTS = {"P-P", "POSTPONED", "VOID", "CANCELLED", "CANCELED", "ABANDONED", "SUSPENDED"}
+
 
 def safe_val(r, idx=None, key=None, default=None):
     """
@@ -312,6 +316,10 @@ def evaluate_predictions(fixture_id):
     """
     For a given fixture_id, fetch the actual result from fixtures, compute points,
     and update predictions table with points_awarded and final_result.
+
+    Void / postponed results (P-P, POSTPONED, etc.) award 0 points to everyone
+    who predicted on that fixture. Other fixtures on the same matchday are
+    unaffected.
     """
     db = get_db()
     cur = db.cursor()
@@ -321,8 +329,19 @@ def evaluate_predictions(fixture_id):
         if not actual_result:
             return False
 
+        actual_result_str = str(actual_result).strip()
+
+        # Postponed / void → everyone gets 0
+        if actual_result_str.upper() in VOID_RESULTS or not SCORE_RE.match(actual_result_str):
+            cur.execute(
+                "UPDATE predictions SET points_awarded = 0, final_result = %s WHERE fixture_id = %s",
+                (actual_result_str, fixture_id),
+            )
+            db.commit()
+            return True
+
         try:
-            actual_home, actual_away = map(int, str(actual_result).split("-"))
+            actual_home, actual_away = map(int, actual_result_str.split("-"))
         except Exception:
             return False
 
@@ -340,12 +359,16 @@ def evaluate_predictions(fixture_id):
                     if pred_home == actual_home and pred_away == actual_away:
                         points = 5
                     # correct outcome (win/draw/lose)
-                    elif ((pred_home - pred_away) * (actual_home - actual_away) > 0) or (pred_home == pred_away and actual_home == actual_away):
+                    elif ((pred_home - pred_away) * (actual_home - actual_away) > 0) or (
+                        pred_home == pred_away and actual_home == actual_away
+                    ):
                         points = 2
                 except Exception:
                     pass
-            cur.execute("UPDATE predictions SET points_awarded=%s, final_result=%s WHERE id=%s",
-                        (points, actual_result, prediction_id))
+            cur.execute(
+                "UPDATE predictions SET points_awarded=%s, final_result=%s WHERE id=%s",
+                (points, actual_result_str, prediction_id),
+            )
         db.commit()
         return True
     except Exception as e:
